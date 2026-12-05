@@ -3,4 +3,4 @@ tests: True
 with-compiler: ghc-9.4.8
 
 package minicelerate
-  ghc-options: -Wall
+  ghc-options: -Wall -Wunused-packages -Wincomplete-patterns -Wincomplete-uni-patterns

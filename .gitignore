@@ -1,9 +1,12 @@
 dist-newstyle
 cabal.project.local
 
-code.c
-code.o
+code_*.c
+code_*.o
 
-shared.c
-shared.o
-shared.so
+shared_*.c
+shared_*.o
+shared_*.so
+
+*.swp
+*.swo

@@ -1,76 +1,61 @@
-module Minicelerate where
+{-# LANGUAGE MagicHash #-}
+module Minicelerate (
+    Tm (..),
+    TwoLevel (..),
+    Kernel,
+    KernelIO,
+    -- * Evaluators
+    interpret,
+    splice,
+    nativeCode,
+    nativeCodeManual,
+    nativeCodeRuntime,
+) where
 
 import Control.Monad.IO.Class     (liftIO)
-import Foreign.Ptr                (FunPtr)
-import System.FilePath            ((</>))
+import Data.Unique                (hashUnique, newUnique)
+import Foreign.Marshal.Array      (withArray)
+import Language.Haskell.TH        (CodeQ)
+import System.FilePath            ((-<.>), (</>))
 import System.Posix.DynamicLinker (RTLDFlags (RTLD_LOCAL, RTLD_NOW), dlopen, dlsym)
 
+import qualified Data.ByteString.Char8      as BS8
 import qualified Language.Haskell.TH        as TH
 import qualified Language.Haskell.TH.Syntax as TH
 import qualified System.Directory           as Dir
 import qualified System.Process             as Proc
 
--------------------------------------------------------------------------------
--- Terms (expressions)
--------------------------------------------------------------------------------
-
--- The term language in this example is very simple on purpose
--- The pipeline how we intepret or compile the term language doesn't change
--- with the complexity of the term language; here we are not interested in
--- "code generation" step.
-data Tm where
-    Var :: Tm
-    Lit :: Double -> Tm
-    Add :: Tm -> Tm -> Tm
-    Sin :: Tm -> Tm
-
-deriving instance Show Tm
+import Minicelerate.Codegen
+import Minicelerate.Digest36
+import Minicelerate.DynamicCall
+import Minicelerate.Tm
+import Minicelerate.Types
 
 -------------------------------------------------------------------------------
 -- Interpreter
 -------------------------------------------------------------------------------
 
-interpret :: Tm -> Double -> Double
-interpret Var       x = x
-interpret (Lit x)   _ = x
-interpret (Add t s) x = interpret t x + interpret s x
-interpret (Sin t)   x = sin (interpret t x)
+interpret :: Tm -> Kernel
+interpret Var              x = x
+interpret (Lit x)          _ = x
+interpret (Add t s)        x = interpret t x + interpret s x
+interpret (Sin t)          x = sin (interpret t x)
+interpret (Fgn (TL f _) t) x = dynamicCallKernel f (interpret t x)
 
 -------------------------------------------------------------------------------
 -- Template Haskell
 -------------------------------------------------------------------------------
 
 -- this would be like using runQ on Intepreter backend of accelerate.
-splice :: Tm -> TH.CodeQ (Double -> Double)
+splice :: Tm -> CodeQ Kernel
 splice t = [|| \x -> $$(splice' t [|| x ||]) ||]
 
-splice' :: Tm -> TH.CodeQ Double -> TH.CodeQ Double
-splice' Var       x = x
-splice' (Lit x)   _ = [|| $$(TH.liftTyped x) :: Double ||]
-splice' (Add t s) x = [|| $$(splice' t x) + $$(splice' s x) ||]
-splice' (Sin t)   x = [|| sin @Double $$(splice' t x) ||]
-
--------------------------------------------------------------------------------
--- C
--------------------------------------------------------------------------------
-
-cProgram :: String -> Tm -> String
-cProgram name t = unlines
-    [ "#include <math.h>"
-    , "#include <stdio.h>"
-    , "double " ++ name ++ "(double x) {"
-    , "    // printf(\"debug: \\n\");"
-    , "    return " ++ cTerm 0 t "" ++ ";"
-    , "}"
-    ]
-
-cTerm :: Int -> Tm -> ShowS
-cTerm _ Var       = showString "x"
-cTerm _ (Lit n)   = shows n
-cTerm d (Add t s) = showParen (d > 5) $
-    cTerm 5 t . showString " + " . cTerm 4 s
-cTerm _ (Sin t)   =
-    showString "sin(" . cTerm 0 t . showChar ')'
+splice' :: Tm -> CodeQ Double -> CodeQ Double
+splice' Var              x = x
+splice' (Lit x)          _ = [|| $$(TH.liftTyped x) :: Double ||]
+splice' (Add t s)        x = [|| $$(splice' t x) + $$(splice' s x) ||]
+splice' (Sin t)          x = [|| sin @Double $$(splice' t x) ||]
+splice' (Fgn (TL _ q) t) x = [|| dynamicCallKernel $$q $$(splice' t x) ||]
 
 -------------------------------------------------------------------------------
 -- Compile time "native" via C, make GHC compile the C code.
@@ -83,7 +68,7 @@ cTerm _ (Sin t)   =
 -- variant would be the cleanest:
 -- The code below doesn't use file system.
 --
-nativeCode :: Tm -> TH.CodeQ (Double -> Double)
+nativeCode :: Tm -> CodeQ KernelIO
 nativeCode t = TH.joinCode $ do
     -- an option would be to use TH.newName to generate fresh name for Haskell name
     --
@@ -98,24 +83,31 @@ nativeCode t = TH.joinCode $ do
     --
     -- but GHC has a bug: https://gitlab.haskell.org/ghc/ghc/-/work_items/28113
     -- we need to use newName anyway :(
-    hsName <- TH.newName "foobar"
-    let cName = "foobar"
+    cName  <- liftIO (generateCName "n")
+    hsName <- TH.newName cName
 
-    let code = cProgram cName t
+    let (code, imports) = cSchedulerProgram cName t
     -- liftIO $ putStrLn code
 
     -- add C program
     TH.addForeignSource TH.LangC code
 
     -- type of FFI import
-    ty <- [t| Double -> Double |]
+    ty <- [t| Scheduler |]
 
     -- add top level FFI import
     TH.addTopDecls $ singleton $
         TH.ForeignD $ TH.ImportF TH.CCall TH.Safe cName hsName ty
 
+    let scheduler :: CodeQ Scheduler
+        scheduler = TH.unsafeCodeCoerce $ TH.varE hsName
+
+    let imports' :: CodeQ [FunPtr Kernel]
+        imports' = liftArray [ f | TL _ f <- imports ]
+
     -- in this simple example we don't need to create wrapper around FFI import
-    return $ TH.unsafeCodeCoerce $ TH.varE hsName
+    return
+        [|| \x -> withArray $$imports' $ \_imports -> return $ $$scheduler _imports x ||]
 
 -------------------------------------------------------------------------------
 -- Compile time by manually invoking GCC.
@@ -126,36 +118,52 @@ nativeCode t = TH.joinCode $ do
 -- is used is not relevant as long as the interface is C calls.
 
 -- | runQ with Native backend.
-nativeCodeManual :: Tm -> TH.CodeQ (Double -> Double)
+nativeCodeManual :: Tm -> CodeQ KernelIO
 nativeCodeManual t = TH.joinCode $ do
     root <- TH.getPackageRoot >>= liftIO . Dir.makeAbsolute
 
-    hsName <- TH.newName "foobar2"
-    let cName = "foobar2"
+    cName <- liftIO (generateCName "nq")
+    hsName <- TH.newName cName
 
-    let code = cProgram cName t
+    let (code, imports) = cSchedulerProgram cName t
     objectPath <- liftIO $ compileCObject root code
 
     -- add C program
     TH.addForeignFilePath TH.RawObject objectPath
 
     -- type of FFI import
-    ty <- [t| Double -> Double |]
+    ty <- [t| Scheduler |]
 
     -- add top level FFI import
     TH.addTopDecls $ singleton $
         TH.ForeignD $ TH.ImportF TH.CCall TH.Safe cName hsName ty
 
+    let scheduler :: CodeQ Scheduler
+        scheduler = TH.unsafeCodeCoerce $ TH.varE hsName
+
+    let imports' :: CodeQ [FunPtr Kernel]
+        imports' = liftArray [ f | TL _ f <- imports ]
+
     -- in this simple example we don't need to create wrapper around FFI import
-    return $ TH.unsafeCodeCoerce $ TH.varE hsName
+    return
+        [|| \x -> withArray $$imports' $ \_imports -> return $ $$scheduler _imports x ||]
+
+liftArray :: [CodeQ a] -> CodeQ [a]
+liftArray []     = [|| [] ||]
+liftArray (x:xs) = [|| $$x : $$(liftArray xs) ||]
 
 compileCObject :: FilePath -> String -> IO FilePath
 compileCObject root code = do
-    let cfile = root </> "code.c"
-    let ofile = root </> "code.o"
+    let hashHex :: String
+        hashHex = digest36 (BS8.pack code)
+
+    let filename = "code_" ++ hashHex
+
+    let cfile = root </> filename -<.> ".c"
+    let ofile = root </> filename -<.> ".o"
 
     writeFile cfile code
-    Proc.callProcess "gcc" ["-c", "-o", ofile, cfile]
+    Proc.callProcess "gcc" ["-c", "-fpic", "-o", ofile, cfile]
 
     return ofile
 
@@ -176,33 +184,35 @@ compileCObject root code = do
 -- In this example library we rather be honest about where IO occurs.
 
 -- | run Native backend.
-nativeCodeRuntime :: Tm -> IO (Double -> Double)
+nativeCodeRuntime :: Tm -> IO (Scheduler, [FunPtr Kernel])
 nativeCodeRuntime tm = do
-    let cName = "foobar3"
+    cName <- generateCName "nr"
+    let (program, imports) = cSchedulerProgram cName tm
+
+    putStrLn program
+
     root <- Dir.getCurrentDirectory
-    so <- compileSharedObject root $ cProgram cName tm
+    so <- compileSharedObject root program
+
+    putStrLn so
 
     -- open shared library and load symbol.
     -- we do "leak" the reference, library stays open until program is terminated.
     dl  <- dlopen so [RTLD_NOW, RTLD_LOCAL]
     sym <- dlsym dl cName
 
-    return (dynamicCall sym)
-
--- dynamic stub to call our foreign type
---
--- I'm not sure how accelarete-llvm-native eventually calls into C,
--- it could be by passing function pointers to some manually written C code
--- instead of asking GHC to create a stub.
---
-foreign import ccall "dynamic"
-    dynamicCall :: FunPtr (Double -> Double) -> Double -> Double
+    return (dynamicCallScheduler sym, [f | TL f _ <- imports])
 
 compileSharedObject :: FilePath -> String -> IO FilePath
 compileSharedObject root code = do
-    let cfile  = root </> "shared.c"
-    let ofile  = root </> "shared.o"
-    let sofile = root </> "shared.so"
+    let hashHex :: String
+        hashHex = digest36 (BS8.pack code)
+
+    let filename = "shared_" ++ hashHex
+
+    let cfile  = root </> filename -<.> ".c"
+    let ofile  = root </> filename -<.> ".o"
+    let sofile = root </> filename -<.> ".so"
 
     writeFile cfile code
     Proc.callProcess "gcc" ["-c", "-fpic", "-o", ofile, cfile]
@@ -224,15 +234,17 @@ compileSharedObject root code = do
 -}
 
 -------------------------------------------------------------------------------
--- Example
--------------------------------------------------------------------------------
-
-example :: Tm
-example = Sin (Add Var (Lit 5))
-
--------------------------------------------------------------------------------
 -- Utilities
 -------------------------------------------------------------------------------
+
+-- | Generate names for C binding
+--
+-- First argument is a "namespace", mainly to avoid runtime and compile-time
+-- name clashes, as their 'Unique's can be the same.
+generateCName :: String -> IO String
+generateCName sfx = do
+    u <- newUnique
+    return $ "fun_" ++ sfx ++ "_" ++ show (hashUnique u)
 
 singleton :: x -> [x]
 singleton x = [x]
